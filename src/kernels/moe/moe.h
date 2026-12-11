@@ -95,6 +95,7 @@ struct MoeNextGrNorm {
 void moe_prefill(const __nv_bfloat16* x, const float* router_logits, std::int32_t router_ld,
                  std::int32_t T, const Nvfp4Experts& experts, const float* y_shared,
                  const float* inj, float* X, const MoePrefillWorkspace& ws, cudaStream_t stream,
+                 cudaEvent_t y_shared_ready = nullptr,
                  const MoeNextGrNorm* next_gr = nullptr);
 
 }  // namespace qwengine::kernels

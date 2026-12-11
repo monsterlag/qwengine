@@ -9,6 +9,7 @@
 #include "core/device.h"
 #include "kernels/common/math.h"
 #include "kernels/common/mma.cuh"
+#include "kernels/common/nvfp4_codec.cuh"
 #include <cstring>
 
 #include <cuda_bf16.h>
@@ -79,8 +80,7 @@ __device__ __forceinline__ std::uint32_t pack_bf16x2(float lo, float hi) {
 }
 
 __device__ __forceinline__ float2 e4m3x2_to_float2(std::uint16_t u) {
-    __half2_raw h = __nv_cvt_fp8x2_to_halfraw2(static_cast<__nv_fp8x2_storage_t>(u), __NV_E4M3);
-    return __half22float2(*reinterpret_cast<__half2*>(&h));
+    return float2_from_e4m3x2(u);
 }
 
 template <int Chunks>
@@ -211,18 +211,6 @@ prefill_route_kernel(const int* __restrict__ idx, int T, int TR, MoePrefillWorks
 enum class Mode { Up, Down };
 
 constexpr int TN = 128, BK = 64, AS = 3, NT = 256, KCH = BK / 8;
-
-__device__ __forceinline__ std::uint32_t bf16x2_from_e2m1x2(std::uint32_t byte_val) {
-    std::uint32_t r;
-    asm("{\n"
-        ".reg .b8 b0;\n"
-        "cvt.u8.u32 b0, %1;\n"
-        "cvt.rn.bf16x2.e2m1x2 %0, b0;\n"
-        "}"
-        : "=r"(r)
-        : "r"(byte_val));
-    return r;
-}
 
 template <int K, int TM>
 struct Cfg {
@@ -378,8 +366,15 @@ __global__ void __launch_bounds__(NT, 1) wgemm_kernel(const GemmArgs g) {
             const int row = warp * 16 + nt * 8 + (lane >> 2);
             const __nv_bfloat162 s = sc[nt][kk];
             const uint2 wd = *reinterpret_cast<const uint2*>(ws + row * C::WSTRIDE + kc / 2);
-            const std::uint32_t h0 = bf16x2_from_e2m1x2((wd.x >> (8 * c)) & 0xffu);
-            const std::uint32_t h1 = bf16x2_from_e2m1x2((wd.y >> (8 * c)) & 0xffu);
+            std::uint32_t h0, h1;
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1000
+            h0 = bf16x2_from_e2m1x2((wd.x >> (8 * c)) & 0xffu);
+            h1 = bf16x2_from_e2m1x2((wd.y >> (8 * c)) & 0xffu);
+#else
+            const std::uint32_t two_bytes = detail::prmt_b32(
+                wd.x, wd.y, static_cast<std::uint32_t>(c) | (static_cast<std::uint32_t>(c + 4) << 4));
+            bf16x2_from_e2m1x2_pair_sw(two_bytes, h0, h1);
+#endif
             const __nv_bfloat162 p0 = __hmul2(*reinterpret_cast<const __nv_bfloat162*>(&h0), s);
             const __nv_bfloat162 p1 = __hmul2(*reinterpret_cast<const __nv_bfloat162*>(&h1), s);
             b[kk][nt][0] = *reinterpret_cast<const unsigned*>(&p0);
@@ -1044,7 +1039,7 @@ MoePrefillWorkspace make_moe_prefill_workspace(void* base, std::int32_t max_toke
 void moe_prefill(const __nv_bfloat16* x, const float* router_logits, std::int32_t router_ld,
                  std::int32_t T, const Nvfp4Experts& experts, const float* y_shared,
                  const float* inj, float* X, const MoePrefillWorkspace& ws, cudaStream_t stream,
-                 const MoeNextGrNorm* next_gr) {
+                 cudaEvent_t y_shared_ready, const MoeNextGrNorm* next_gr) {
     if (T <= 0) return;
     CUDA_CHECK(cudaMemsetAsync(ws.counts, 0, sizeof(std::int32_t) * kExperts, stream));
     prefill_topk_kernel<<<(T + 7) / 8, 256, 0, stream>>>(router_logits, router_ld, T, ws.idx,
@@ -1111,6 +1106,9 @@ void moe_prefill(const __nv_bfloat16* x, const float* router_logits, std::int32_
         launch_wgemm<Mode::Down, kInter, 32>(dn_args, (kHidden / TN) * max_tiles, stream);
     }
 
+    if (y_shared_ready != nullptr) {
+        CUDA_CHECK(cudaStreamWaitEvent(stream, y_shared_ready, 0));
+    }
     if (next_gr != nullptr) {
         prefill_combine_gr_kernel<true><<<T, kHidden / 8, 0, stream>>>(
             reinterpret_cast<const uint4*>(ws.down), ws.wts, y_shared, inj, X, *next_gr);

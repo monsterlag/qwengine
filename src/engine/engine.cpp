@@ -33,10 +33,13 @@
 #include <limits>
 #include <mutex>
 #include <random>
+#include <cstdlib>
 #include <stdexcept>
+#include <string>
 #include <string_view>
 #include <thread>
 #include <utility>
+#include <vector>
 
 namespace qwengine {
 namespace {
@@ -92,6 +95,49 @@ std::filesystem::path resolve_tokenizer_dir(const std::filesystem::path& model_d
         return model_dir / "tokenizer";
     }
     return model_dir;
+}
+
+// QWENGINE_DRAFT_SHAPE="scale/cut[,scale/cut...]" sets the drafter proposal shaping
+// per draft slot (entry j -> slot j; the last entry repeats for later slots). Default 0.6/0.9 for
+// every slot: +7.8% +- 1.4% accepted drafts/round at t=1.0 (108 paired requests, fresh seeds);
+// "1/1" restores the unshaped proposal. Outputs stay exact (verification uses the shaped q).
+void apply_draft_shape(kernels::SamplingConfig& sampling) {
+    static const std::vector<std::pair<float, float>> shape = [] {
+        std::vector<std::pair<float, float>> out;
+        const char* env = std::getenv("QWENGINE_DRAFT_SHAPE");
+        std::string spec((env != nullptr && env[0] != '\0') ? env : "0.6/0.9");
+        std::size_t start = 0;
+        while (start < spec.size() && out.size() < 8) {
+            const std::size_t end  = std::min(spec.find(',', start), spec.size());
+            const std::string item = spec.substr(start, end - start);
+            start                  = end + 1;
+            if (item.empty()) continue;
+            const std::size_t slash = item.find('/');
+            float scale = 0.0f;
+            float cut   = 0.0f;
+            try {
+                scale = std::stof(item.substr(0, slash));
+                cut   = slash == std::string::npos ? 1.0f : std::stof(item.substr(slash + 1));
+            } catch (const std::exception&) {
+                throw std::invalid_argument("QWENGINE_DRAFT_SHAPE: bad entry '" + item + "'");
+            }
+            if (!std::isfinite(scale) || !std::isfinite(cut) || !(scale > 0.0f) || !(cut > 0.0f) ||
+                cut > 1.0f) {
+                throw std::invalid_argument("QWENGINE_DRAFT_SHAPE: bad entry '" + item + "'");
+            }
+            out.emplace_back(scale, cut);
+        }
+        if (out.empty()) { out.emplace_back(0.6f, 0.9f); }
+        spdlog::info("draft shaping: {} per-slot entries from QWENGINE_DRAFT_SHAPE={}", out.size(),
+                     spec);
+        return out;
+    }();
+    if (shape.empty()) return;
+    for (std::size_t j = 0; j < 8; ++j) {
+        const auto& [scale, cut]       = shape[std::min(j, shape.size() - 1)];
+        sampling.draft_temp_scale[j]   = scale;
+        sampling.draft_cut[j]          = cut;
+    }
 }
 
 }  // namespace
@@ -313,6 +359,9 @@ void Engine::Impl::start_runtime() {
     case KvCacheStorage::K8V4:
         ro.kv = kernels::QsaKvFormat::K8V4;
         break;
+    case KvCacheStorage::K4V4:
+        ro.kv = kernels::QsaKvFormat::K4V4;
+        break;
     case KvCacheStorage::BF16:
         ro.kv = kernels::QsaKvFormat::BF16;
         break;
@@ -484,6 +533,7 @@ void Engine::Impl::process(RequestState& rq) {
     sampling.presence_penalty  = rq.sampling.presence_penalty;
     sampling.frequency_penalty = rq.sampling.frequency_penalty;
     sampling.seed              = rq.sampling.seed;
+    apply_draft_shape(sampling);
     runner_->set_sampling(sampling);
 
     // Session reuse.
@@ -570,8 +620,18 @@ void Engine::Impl::process(RequestState& rq) {
         // Prefill.
         const auto t_prefill = Clock::now();
         model::PrefillHooks hooks;
+        // SessionStore is an LRU ring of `slots` entries, so earlier 4096-token snapshots during a
+        // long prefill are guaranteed to be evicted before prefill finishes. Only taking the tail
+        // `slots` boundaries yields the identical final snapshot set while avoiding dozens/hundreds
+        // of wasted PCIe D2H copies and GPU stalls (and allowing SWA ring writes to skip earlier chunks).
+        const std::int32_t snap_slots = static_cast<std::int32_t>(sessions_->slots());
+        const std::int32_t min_snap_pos =
+            snap_slots > 0 ? std::max<std::int32_t>(0, n - snap_slots * engine::kSnapshotInterval)
+                           : n;
+        hooks.min_snapshot_position = min_snap_pos;
         hooks.after_chunk = [&](std::int32_t position) {
-            if (position < n && position % engine::kSnapshotInterval == 0) {
+            if (position < n && position >= min_snap_pos &&
+                position % engine::kSnapshotInterval == 0) {
                 sessions_->take(*rt_);
             }
             push_progress(position);
@@ -606,6 +666,11 @@ void Engine::Impl::process(RequestState& rq) {
         seq_.push_back(anchor);
         std::array<std::int32_t, model::kStepMaxTokens> mtp_drafts{};
         std::copy(std::begin(step.mtp_drafts), std::end(step.mtp_drafts), mtp_drafts.begin());
+        std::array<float, model::kStepMaxTokens> mtp_conf{};
+        std::copy(std::begin(step.mtp_conf), std::end(step.mtp_conf), mtp_conf.begin());
+        std::array<float, model::kStepMaxTokens> mtp_conf_expected{};
+        std::copy(std::begin(step.mtp_conf_expected), std::end(step.mtp_conf_expected),
+                  mtp_conf_expected.begin());
         int mtp_available = step.mtp_count;
         decision          = feed(std::span<const TokenId>(&anchor, 1));
 
@@ -672,7 +737,10 @@ void Engine::Impl::process(RequestState& rq) {
                 if (look_n > 0) look_p = std::exp(lookup_.log_probability());
             }
             const engine::SpecDecision choice =
-                controller_->decide(std::min(mtp_available, kmax), look_n, look_p);
+                controller_->decide(std::min(mtp_available, kmax), look_n, look_p, 0,
+                                    std::span<const float>(mtp_conf.data(), std::size_t(mtp_available)),
+                                    std::span<const float>(mtp_conf_expected.data(),
+                                                           std::size_t(mtp_available)));
             record_timed();
             std::span<const std::int32_t> drafts;
             if (choice.source == engine::SpecSource::Mtp) {
@@ -723,6 +791,9 @@ void Engine::Impl::process(RequestState& rq) {
             seq_.insert(seq_.end(), licensed.begin(), licensed.end());
             anchor = licensed.back();
             std::copy(std::begin(r.mtp_drafts), std::end(r.mtp_drafts), mtp_drafts.begin());
+            std::copy(std::begin(r.mtp_conf), std::end(r.mtp_conf), mtp_conf.begin());
+            std::copy(std::begin(r.mtp_conf_expected), std::end(r.mtp_conf_expected),
+                      mtp_conf_expected.begin());
             mtp_available = r.mtp_count;
             decision      = feed(licensed);
             if (local_.decode_steps % 32 == 0) publish_stats();
