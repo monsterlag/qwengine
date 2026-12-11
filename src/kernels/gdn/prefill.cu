@@ -186,25 +186,32 @@ PrefillLayout plan_prefill(std::int32_t tokens) {
 struct PrepareSmem {
     static constexpr int kKsBytes    = kBT * kPadD * sizeof(__nv_bfloat16);  // 17408 B
     static constexpr int kQsBytes    = kBT * kPadD * sizeof(__nv_bfloat16);  // 17408 B (>= 64*64*4)
+    static constexpr int kKkLowElems = kBT * (kBT - 1) / 2;                  // 2016 strictly lower tri
+    static constexpr int kKkLowBytes = kKkLowElems * sizeof(float);          // 8064 B (16B aligned)
     static constexpr int kOffKs      = 0;
     static constexpr int kOffQs      = kOffKs + kKsBytes;
-    static constexpr int kOffG       = kOffQs + kQsBytes;
-    static constexpr int kOffBt      = kOffG + kBT * sizeof(float);
-    static constexpr int kOffBtEg    = kOffBt + kBT * sizeof(float);
-    static constexpr int kTotalBytes = kOffBtEg + kBT * sizeof(float);       // 35584 B (2 CTAs/SM)
+    static constexpr int kOffKkLow   = kOffQs + kQsBytes;
+    static constexpr int kOffG       = kOffKkLow + kKkLowBytes;
+    static constexpr int kOffBt      = kOffG + kQkGroup * kBT * sizeof(float);
+    static constexpr int kOffBtEg    = kOffBt + kQkGroup * kBT * sizeof(float);
+    static constexpr int kTotalBytes = kOffBtEg + kQkGroup * kBT * sizeof(float);  // 44416 B (2 CTAs/SM)
 };
 static_assert(PrepareSmem::kQsBytes >= kBT * kBT * static_cast<int>(sizeof(float)));
+static_assert(PrepareSmem::kTotalBytes <= 48 * 1024);
+
+__device__ __forceinline__ int tri_idx(int r, int j) { return ((r * (r - 1)) >> 1) + j; }
 
 __global__ void __launch_bounds__(kThreads, 2)
     chunk_prepare_kernel(const __nv_bfloat16* __restrict__ conv_out, const float* __restrict__ g,
                          const float* __restrict__ beta, ChunkBuffers ws) {
     extern __shared__ __align__(16) unsigned char smem_raw[];
-    auto* const Ks   = reinterpret_cast<__nv_bfloat16*>(smem_raw + PrepareSmem::kOffKs);
-    auto* const Qs   = reinterpret_cast<__nv_bfloat16*>(smem_raw + PrepareSmem::kOffQs);
-    auto* const L    = reinterpret_cast<float*>(smem_raw + PrepareSmem::kOffQs);
-    auto* const G    = reinterpret_cast<float*>(smem_raw + PrepareSmem::kOffG);
-    auto* const Bt   = reinterpret_cast<float*>(smem_raw + PrepareSmem::kOffBt);
-    auto* const BtEg = reinterpret_cast<float*>(smem_raw + PrepareSmem::kOffBtEg);
+    auto* const Ks     = reinterpret_cast<__nv_bfloat16*>(smem_raw + PrepareSmem::kOffKs);
+    auto* const Qs     = reinterpret_cast<__nv_bfloat16*>(smem_raw + PrepareSmem::kOffQs);
+    auto* const L      = reinterpret_cast<float*>(smem_raw + PrepareSmem::kOffQs);
+    auto* const KkLow  = reinterpret_cast<float*>(smem_raw + PrepareSmem::kOffKkLow);
+    auto* const G_all  = reinterpret_cast<float*>(smem_raw + PrepareSmem::kOffG);
+    auto* const Bt_all = reinterpret_cast<float*>(smem_raw + PrepareSmem::kOffBt);
+    auto* const BE_all = reinterpret_cast<float*>(smem_raw + PrepareSmem::kOffBtEg);
 
     const int tid         = static_cast<int>(threadIdx.x);
     const int warp        = tid >> 5;
@@ -231,121 +238,164 @@ __global__ void __launch_bounds__(kThreads, 2)
         store_vec((is_q ? Qs : Ks) + r * kPadD + d, packed);
         store_vec((is_q ? qn_dst : kn_dst) + r * kD + d, packed);
     }
+
+    // Parallel prefix sums of G, Bt, BtEg for all kQkGroup value heads in one pass (2 warps/head).
+    static_assert(kQkGroup * 2 <= kThreads / 32);
+    if (tid < kQkGroup * kBT) {
+        const int gh = tid / kBT;
+        const int tt = tid % kBT;
+        const int h  = qh * kQkGroup + gh;
+        Bt_all[tid]  = beta[(t0 + tt) * kValueHeads + h];
+        float gv     = g[(t0 + tt) * kValueHeads + h];
+#pragma unroll
+        for (int off = 1; off < 32; off <<= 1) {
+            const float prev = __shfl_up_sync(0xffffffffu, gv, off);
+            if (lane >= off) { gv += prev; }
+        }
+        G_all[tid] = gv;
+    }
     __syncthreads();
+    if (tid < kQkGroup * kBT) {
+        const int gh = tid / kBT;
+        const int tt = tid % kBT;
+        if (tt >= 32) { G_all[tid] += G_all[gh * kBT + 31]; }
+    }
+    __syncthreads();
+    if (tid < kQkGroup * kBT) {
+        const int gh          = tid / kBT;
+        const int tt          = tid % kBT;
+        const int h           = qh * kQkGroup + gh;
+        const std::int64_t ch = static_cast<std::int64_t>(chunk) * kValueHeads + h;
+        const float gv        = G_all[tid];
+        const float glast     = G_all[gh * kBT + (kBT - 1)];
+        const float eg        = expf(gv);
+        BE_all[tid]           = Bt_all[tid] * eg;
+        ws.eg[ch * kBT + tt]  = eg;
+        ws.ekd[ch * kBT + tt] = expf(glast - gv);
+        if (tt == 0) { ws.dlast[ch] = expf(glast); }
+    }
 
     // K K^T and Q K^T via BF16 m16n8k16 MMA (FP32 accumulate), shared across kQkGroup value heads.
-    // 8 warps = 4 row-warps (16 rows each) x 2 col-warps (32 cols each = 4 n-tiles of 8).
-    const int wt = warp >> 1;
-    const int wc = warp & 1;
-    const int mg = lane >> 2;
-    const int mc = lane & 3;
-    float kk[4][4] = {};
-    float qk[4][4] = {};
+    // Emit ws.aqk for all value heads, materialize L for gh=0, and stash strictly lower-triangular
+    // K K^T into SMEM so both kk[4][4] and qk[4][4] die before the x[64] forward-substitution loop
+    // (eliminating the 128 B local stack spill while staying at 2 CTAs/SM).
+    {
+        const int wt = warp >> 1;
+        const int wc = warp & 1;
+        const int mg = lane >> 2;
+        const int mc = lane & 3;
+        float kk[4][4] = {};
+        float qk[4][4] = {};
 #pragma unroll
-    for (int ks = 0; ks < kD / 16; ++ks) {
-        const int a_row = wt * 16 + (lane & 15);
-        const int a_col = ks * 16 + (lane >> 4) * 8;
-        unsigned ak0, ak1, ak2, ak3, aq0, aq1, aq2, aq3;
-        ldmatrix_x4(ak0, ak1, ak2, ak3, smem_addr(Ks + a_row * kPadD + a_col));
-        ldmatrix_x4(aq0, aq1, aq2, aq3, smem_addr(Qs + a_row * kPadD + a_col));
+        for (int ks = 0; ks < kD / 16; ++ks) {
+            const int a_row = wt * 16 + (lane & 15);
+            const int a_col = ks * 16 + (lane >> 4) * 8;
+            unsigned ak0, ak1, ak2, ak3, aq0, aq1, aq2, aq3;
+            ldmatrix_x4(ak0, ak1, ak2, ak3, smem_addr(Ks + a_row * kPadD + a_col));
+            ldmatrix_x4(aq0, aq1, aq2, aq3, smem_addr(Qs + a_row * kPadD + a_col));
 #pragma unroll
-        for (int np = 0; np < 2; ++np) {
-            const int b_row = wc * 32 + np * 16 + (lane & 7) + ((lane >> 4) << 3);
-            const int b_col = ks * 16 + ((lane >> 3) & 1) * 8;
-            unsigned b0, b1, b2, b3;
-            ldmatrix_x4(b0, b1, b2, b3, smem_addr(Ks + b_row * kPadD + b_col));
-            mma_bf16(kk[2 * np][0], kk[2 * np][1], kk[2 * np][2], kk[2 * np][3],
-                     ak0, ak1, ak2, ak3, b0, b1);
-            mma_bf16(kk[2 * np + 1][0], kk[2 * np + 1][1], kk[2 * np + 1][2], kk[2 * np + 1][3],
-                     ak0, ak1, ak2, ak3, b2, b3);
-            mma_bf16(qk[2 * np][0], qk[2 * np][1], qk[2 * np][2], qk[2 * np][3],
-                     aq0, aq1, aq2, aq3, b0, b1);
-            mma_bf16(qk[2 * np + 1][0], qk[2 * np + 1][1], qk[2 * np + 1][2], qk[2 * np + 1][3],
-                     aq0, aq1, aq2, aq3, b2, b3);
+            for (int np = 0; np < 2; ++np) {
+                const int b_row = wc * 32 + np * 16 + (lane & 7) + ((lane >> 4) << 3);
+                const int b_col = ks * 16 + ((lane >> 3) & 1) * 8;
+                unsigned b0, b1, b2, b3;
+                ldmatrix_x4(b0, b1, b2, b3, smem_addr(Ks + b_row * kPadD + b_col));
+                mma_bf16(kk[2 * np][0], kk[2 * np][1], kk[2 * np][2], kk[2 * np][3],
+                         ak0, ak1, ak2, ak3, b0, b1);
+                mma_bf16(kk[2 * np + 1][0], kk[2 * np + 1][1], kk[2 * np + 1][2], kk[2 * np + 1][3],
+                         ak0, ak1, ak2, ak3, b2, b3);
+                mma_bf16(qk[2 * np][0], qk[2 * np][1], qk[2 * np][2], qk[2 * np][3],
+                         aq0, aq1, aq2, aq3, b0, b1);
+                mma_bf16(qk[2 * np + 1][0], qk[2 * np + 1][1], qk[2 * np + 1][2], qk[2 * np + 1][3],
+                         aq0, aq1, aq2, aq3, b2, b3);
+            }
+        }
+        __syncthreads();  // Qs is now free and aliased by L; G_all/Bt_all are ready.
+
+        const int r0 = wt * 16 + mg;
+        const int r1 = r0 + 8;
+        // Stash strictly lower-triangular kk for gh >= 1.
+#pragma unroll
+        for (int nt = 0; nt < 4; ++nt) {
+            const int j0 = wc * 32 + nt * 8 + 2 * mc;
+            const int j1 = j0 + 1;
+            if (r0 > j0) KkLow[tri_idx(r0, j0)] = kk[nt][0];
+            if (r0 > j1) KkLow[tri_idx(r0, j1)] = kk[nt][1];
+            if (r1 > j0) KkLow[tri_idx(r1, j0)] = kk[nt][2];
+            if (r1 > j1) KkLow[tri_idx(r1, j1)] = kk[nt][3];
+        }
+        // Emit ws.aqk for all value heads and build L for gh = 0 while kk/qk are in registers.
+#pragma unroll
+        for (int gh = 0; gh < kQkGroup; ++gh) {
+            const int h                  = qh * kQkGroup + gh;
+            const std::int64_t ch        = static_cast<std::int64_t>(chunk) * kValueHeads + h;
+            const float* const G         = G_all + gh * kBT;
+            const float* const Bt        = Bt_all + gh * kBT;
+            __nv_bfloat16* const aqk_dst = ws.aqk + ch * (kBT * kBT);
+            const float gr0 = G[r0], gr1 = G[r1];
+            const float br0 = Bt[r0], br1 = Bt[r1];
+#pragma unroll
+            for (int nt = 0; nt < 4; ++nt) {
+                const int j0    = wc * 32 + nt * 8 + 2 * mc;
+                const int j1    = j0 + 1;
+                const float gj0 = G[j0], gj1 = G[j1];
+                const float d00 = r0 >= j0 ? expf(gr0 - gj0) : 0.0f;
+                const float d01 = r0 >= j1 ? expf(gr0 - gj1) : 0.0f;
+                const float d10 = r1 >= j0 ? expf(gr1 - gj0) : 0.0f;
+                const float d11 = r1 >= j1 ? expf(gr1 - gj1) : 0.0f;
+                if (gh == 0) {
+                    store_vec(L + r0 * kBT + j0,
+                              make_float2(r0 > j0 ? br0 * kk[nt][0] * d00 : 0.0f,
+                                          r0 > j1 ? br0 * kk[nt][1] * d01 : 0.0f));
+                    store_vec(L + r1 * kBT + j0,
+                              make_float2(r1 > j0 ? br1 * kk[nt][2] * d10 : 0.0f,
+                                          r1 > j1 ? br1 * kk[nt][3] * d11 : 0.0f));
+                }
+                store_vec(aqk_dst + r0 * kBT + j0,
+                          pack_bf2(r0 >= j0 ? qk[nt][0] * d00 : 0.0f,
+                                   r0 >= j1 ? qk[nt][1] * d01 : 0.0f));
+                store_vec(aqk_dst + r1 * kBT + j0,
+                          pack_bf2(r1 >= j0 ? qk[nt][2] * d10 : 0.0f,
+                                   r1 >= j1 ? qk[nt][3] * d11 : 0.0f));
+            }
         }
     }
-    __syncthreads();  // Qs is now free and aliased by L.
+    __syncthreads();  // L for gh = 0 and KkLow are visible; kk and qk are dead.
 
     const __nv_bfloat16* const v_base = conv_out + 2 * kKeyDim;
     const bool is_u                   = tid < kD;
     const int col                     = tid & (kD - 1);
 
     for (int gh = 0; gh < kQkGroup; ++gh) {
-        const int h = qh * kQkGroup + gh;
+        const int h           = qh * kQkGroup + gh;
         const std::int64_t ch = static_cast<std::int64_t>(chunk) * kValueHeads + h;
+        const float* const G  = G_all + gh * kBT;
+        const float* const Bt = Bt_all + gh * kBT;
+        const float* const BE = BE_all + gh * kBT;
 
-        // Load beta & g and run 2-warp inclusive prefix sum over G[0..63].
-        if (tid < kBT) {
-            Bt[tid] = beta[(t0 + tid) * kValueHeads + h];
-            float gv = g[(t0 + tid) * kValueHeads + h];
-#pragma unroll
-            for (int off = 1; off < 32; off <<= 1) {
-                const float prev = __shfl_up_sync(0xffffffffu, gv, off);
-                if (lane >= off) { gv += prev; }
+        if (gh > 0) {
+            for (int idx = tid; idx < kBT * kBT; idx += kThreads) {
+                const int r = idx >> 6;
+                const int j = idx & 63;
+                L[idx]      = (r > j) ? Bt[r] * KkLow[tri_idx(r, j)] * expf(G[r] - G[j]) : 0.0f;
             }
-            G[tid] = gv;
+            __syncthreads();
         }
-        __syncthreads();
-        if (tid < kBT && warp == 1) {
-            G[tid] += G[31];
-        }
-        __syncthreads();
-        if (tid < kBT) {
-            const float gv    = G[tid];
-            const float glast = G[kBT - 1];
-            const float eg    = expf(gv);
-            BtEg[tid]         = Bt[tid] * eg;
-            ws.eg[ch * kBT + tid]  = eg;
-            ws.ekd[ch * kBT + tid] = expf(glast - gv);
-            if (tid == 0) { ws.dlast[ch] = expf(glast); }
-        }
-
-        // Materialize L[64][64] (FP32) and ws.aqk[chunk][h][64][64] (BF16).
-        __nv_bfloat16* const aqk_dst = ws.aqk + ch * (kBT * kBT);
-        const int r0 = wt * 16 + mg;
-        const int r1 = r0 + 8;
-        const float gr0 = G[r0], gr1 = G[r1];
-        const float br0 = Bt[r0], br1 = Bt[r1];
-#pragma unroll
-        for (int nt = 0; nt < 4; ++nt) {
-            const int j0    = wc * 32 + nt * 8 + 2 * mc;
-            const int j1    = j0 + 1;
-            const float gj0 = G[j0], gj1 = G[j1];
-            const float d00 = r0 >= j0 ? expf(gr0 - gj0) : 0.0f;
-            const float d01 = r0 >= j1 ? expf(gr0 - gj1) : 0.0f;
-            const float d10 = r1 >= j0 ? expf(gr1 - gj0) : 0.0f;
-            const float d11 = r1 >= j1 ? expf(gr1 - gj1) : 0.0f;
-            store_vec(L + r0 * kBT + j0,
-                      make_float2(r0 > j0 ? br0 * kk[nt][0] * d00 : 0.0f,
-                                  r0 > j1 ? br0 * kk[nt][1] * d01 : 0.0f));
-            store_vec(L + r1 * kBT + j0,
-                      make_float2(r1 > j0 ? br1 * kk[nt][2] * d10 : 0.0f,
-                                  r1 > j1 ? br1 * kk[nt][3] * d11 : 0.0f));
-            store_vec(aqk_dst + r0 * kBT + j0,
-                      pack_bf2(r0 >= j0 ? qk[nt][0] * d00 : 0.0f,
-                               r0 >= j1 ? qk[nt][1] * d01 : 0.0f));
-            store_vec(aqk_dst + r1 * kBT + j0,
-                      pack_bf2(r1 >= j0 ? qk[nt][2] * d10 : 0.0f,
-                               r1 >= j1 ? qk[nt][3] * d11 : 0.0f));
-        }
-        __syncthreads();
 
         // Exact FP32 forward substitution: columns 0..127 solve U, 128..255 solve W.
         const __nv_bfloat16* const vcol =
             v_base + t0 * kConvChannels + static_cast<std::int64_t>(h) * kD + col;
-        float x[kBT];
+        __nv_bfloat16* const dst = (is_u ? ws.U : ws.W) + ch * (kBT * kD) + col;
+        float x[kBT - 1];
 #pragma unroll
         for (int i = 0; i < kBT; ++i) {
             float rhs = is_u
                 ? Bt[i] * __bfloat162float(vcol[static_cast<std::int64_t>(i) * kConvChannels])
-                : BtEg[i] * __bfloat162float(Ks[i * kPadD + col]);
+                : BE[i] * __bfloat162float(Ks[i * kPadD + col]);
 #pragma unroll
             for (int j = 0; j < i; ++j) { rhs = fmaf(-L[i * kBT + j], x[j], rhs); }
-            x[i] = rhs;
+            if (i < kBT - 1) { x[i] = rhs; }
+            dst[i * kD] = __float2bfloat16_rn(rhs);
         }
-        __nv_bfloat16* const dst = (is_u ? ws.U : ws.W) + ch * (kBT * kD) + col;
-#pragma unroll
-        for (int i = 0; i < kBT; ++i) { dst[i * kD] = __float2bfloat16_rn(x[i]); }
         if (gh + 1 < kQkGroup) { __syncthreads(); }
     }
 }
