@@ -8,6 +8,7 @@
 
 #include "core/device.h"
 #include "kernels/common/math.h"
+#include "kernels/common/pdl.cuh"
 #include "kernels/common/mma.cuh"
 #include "kernels/common/nvfp4_codec.cuh"
 #include <cstring>
@@ -174,35 +175,100 @@ __global__ void prefill_topk_kernel(const float* __restrict__ logits, int ld, in
     }
 }
 
-__global__ void __launch_bounds__(1024)
-prefill_route_kernel(const int* __restrict__ idx, int T, int TR, MoePrefillWorkspace w) {
-    __shared__ int offs[kExperts], tile0[kExperts + 1], cursor[kExperts];
-    const int tid = static_cast<int>(threadIdx.x);
-    if (tid == 0) {
-        int o = 0, tl = 0;
-        for (int e = 0; e < kExperts; ++e) {
-            const int c = w.counts[e];
-            offs[e] = o;
-            tile0[e] = tl;
-            o += c;
-            tl += (c + TR - 1) / TR;
+// Parallel 8-warp exclusive prefix sum over kExperts (256) counts, tile table emit, and
+// optional single-CTA scatter for small T (T <= 256). For T > 256, stores offs[e] into
+// w.counts[e] and triggers prefill_route_scatter_kernel across multiple SMs via PDL.
+template <bool ScatterHere>
+__global__ void __launch_bounds__(256)
+prefill_route_plan_kernel(const int* __restrict__ idx, int T, int TR, MoePrefillWorkspace w) {
+    if constexpr (!ScatterHere) pdl_trigger();
+    __shared__ int warp_c[8], warp_t[8], offs[kExperts], cursor[kExperts];
+    const int tid  = static_cast<int>(threadIdx.x);
+    const int lane = tid & 31;
+    const int warp = tid >> 5;
+
+    const int c = w.counts[tid];
+    const int t = (c + TR - 1) / TR;
+    int ci = c, ti = t;
+#pragma unroll
+    for (int d = 1; d < 32; d <<= 1) {
+        const int nc = __shfl_up_sync(0xffffffffu, ci, d);
+        const int nt = __shfl_up_sync(0xffffffffu, ti, d);
+        if (lane >= d) {
+            ci += nc;
+            ti += nt;
         }
-        tile0[kExperts] = tl;
-        *w.tiles_n = tl;
     }
-    if (tid < kExperts) cursor[tid] = 0;
+    if (lane == 31) {
+        warp_c[warp] = ci;
+        warp_t[warp] = ti;
+    }
+    if constexpr (ScatterHere) cursor[tid] = 0;
     __syncthreads();
-    if (tid < kExperts) {
-        const int c = w.counts[tid];
-        for (int i = 0; i * TR < c; ++i) {
-            w.tiles[tile0[tid] + i] = make_int4(tid, offs[tid] + i * TR, min(TR, c - i * TR), 0);
+
+    int c_base = 0, t_base = 0;
+#pragma unroll
+    for (int j = 0; j < 8; ++j) {
+        if (j < warp) {
+            c_base += warp_c[j];
+            t_base += warp_t[j];
         }
     }
-    for (int p = tid; p < T * kTopK; p += static_cast<int>(blockDim.x)) {
-        const int e = idx[p];
-        const int pos = offs[e] + atomicAdd(&cursor[e], 1);
+    const int my_off   = c_base + ci - c;
+    const int my_tile0 = t_base + ti - t;
+    if (tid == kExperts - 1) *w.tiles_n = my_tile0 + t;
+
+    if constexpr (ScatterHere) {
+        offs[tid] = my_off;
+    } else {
+        w.counts[tid] = my_off;
+    }
+    for (int i = 0; i * TR < c; ++i) {
+        w.tiles[my_tile0 + i] = make_int4(tid, my_off + i * TR, min(TR, c - i * TR), 0);
+    }
+
+    if constexpr (ScatterHere) {
+        __syncthreads();
+        const int pairs = T * kTopK;
+        for (int p = tid; p < pairs; p += 256) {
+            const int e   = idx[p];
+            const int pos = offs[e] + atomicAdd(&cursor[e], 1);
+            w.pair_token[pos] = p / kTopK;
+            w.pair_dst[pos]   = p;
+        }
+    }
+}
+
+__global__ void __launch_bounds__(256, 4)
+prefill_route_scatter_kernel(const int* __restrict__ idx, int T, MoePrefillWorkspace w) {
+    __shared__ int local_cnt[kExperts], local_off[kExperts];
+    const int tid = static_cast<int>(threadIdx.x);
+    local_cnt[tid] = 0;
+    pdl_wait();
+    const int* g_idx = pdl_coherent(idx);
+    int* g_counts    = pdl_coherent(w.counts);
+    __syncthreads();
+
+    const int pairs   = T * kTopK;
+    const int chunk   = (pairs + static_cast<int>(gridDim.x) - 1) / static_cast<int>(gridDim.x);
+    const int p_begin = static_cast<int>(blockIdx.x) * chunk;
+    const int p_end   = min(pairs, p_begin + chunk);
+
+    for (int p = p_begin + tid; p < p_end; p += 256) {
+        atomicAdd(&local_cnt[g_idx[p]], 1);
+    }
+    __syncthreads();
+
+    const int c    = local_cnt[tid];
+    local_off[tid] = (c > 0) ? atomicAdd(&g_counts[tid], c) : 0;
+    local_cnt[tid] = 0;
+    __syncthreads();
+
+    for (int p = p_begin + tid; p < p_end; p += 256) {
+        const int e       = g_idx[p];
+        const int pos     = local_off[e] + atomicAdd(&local_cnt[e], 1);
         w.pair_token[pos] = p / kTopK;
-        w.pair_dst[pos] = p;
+        w.pair_dst[pos]   = p;
     }
 }
 
@@ -1047,7 +1113,15 @@ void moe_prefill(const __nv_bfloat16* x, const float* router_logits, std::int32_
     CUDA_CHECK(cudaGetLastError());
     const int tm = moe_tile_rows(T);
     const int max_tiles = moe_max_tiles_for(T, tm);
-    prefill_route_kernel<<<1, 1024, 0, stream>>>(ws.idx, T, tm, ws);
+    if (T <= 256) {
+        prefill_route_plan_kernel<true><<<1, 256, 0, stream>>>(ws.idx, T, tm, ws);
+    } else {
+        prefill_route_plan_kernel<false><<<1, 256, 0, stream>>>(ws.idx, T, tm, ws);
+        CUDA_CHECK(cudaGetLastError());
+        const int scatter_ctas = std::min(32, (T * kTopK + 255) / 256);
+        CUDA_CHECK(pdl_launch(prefill_route_scatter_kernel, dim3(scatter_ctas), dim3(256), 0,
+                              stream, ws.idx, T, ws));
+    }
     CUDA_CHECK(cudaGetLastError());
 
     GemmArgs up_args;
